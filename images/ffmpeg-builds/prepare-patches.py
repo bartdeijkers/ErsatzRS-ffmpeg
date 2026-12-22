@@ -16,6 +16,12 @@ UPSTREAMED = (
     "0023-avcodec-qsvdec-fix-av1-duplicate-hdr-side-data.patch",
 )
 
+# Corrections for regressions introduced in n9.1 itself. They exist only in
+# patches/9.1/common because the separately pinned macOS recipe predates them.
+ADDED_IN_9_1 = (
+    "0037-avformat-hls-start-live-streams-at-the-first-packet.patch",
+)
+
 
 def stage_patches(destination: Path, platform: str) -> None:
     patches = Path(__file__).parent / "patches"
@@ -23,7 +29,7 @@ def stage_patches(destination: Path, platform: str) -> None:
     for name in UPSTREAMED:
         (destination / name).unlink()
     for patch in (patches / "9.1" / "common").glob("*.patch"):
-        if not (destination / patch.name).is_file():
+        if patch.name not in ADDED_IN_9_1 and not (destination / patch.name).is_file():
             raise SystemExit(f"Unexpected n9.1 patch replacement: {patch.name}")
         shutil.copy2(patch, destination)
     if platform == "win64":
