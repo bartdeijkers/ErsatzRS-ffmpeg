@@ -200,6 +200,11 @@ jobs:
               -frames:v 1 -f null -"
           rm "$OUTDIR/$dest/drawtext-proof.txt"
           python3 "$GITHUB_WORKSPACE/scripts/verify-svg.py" "$OUTDIR/$dest/ffmpeg"
+          # Patch 0037: live HLS playlists must start at their first packet
+          # (upstream ErsatzTV-ffmpeg reproducer, all cases must pass).
+          docker run --rm -v "$OUTDIR/$dest:/pkg:ro" \
+            -v "$GITHUB_WORKSPACE/scripts/upstream-regressions/tests:/tests:ro" \
+            debian:bookworm-slim bash /tests/hls-live-start-time.sh /pkg/ffmpeg
           pkg="${dest}.tar.gz"
           tar -C "$OUTDIR" -czf "$OUTDIR/$pkg" "$dest"
           ( cd "$OUTDIR" && sha256sum "$pkg" > "$pkg.sha256" )

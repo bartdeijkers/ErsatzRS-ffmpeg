@@ -13,6 +13,12 @@ All notable changes are documented here using Keep a Changelog categories.
 
 ### Fixed
 
+- Start live HLS playlists at their first packet again. FFmpeg n9.1 reported
+  the start of the segment list as the stream start time, so outputs began
+  with a gap and could be empty or repeat the first frame on remote live
+  streams. Patch 0037 ports the ErsatzTV-ffmpeg correction with its reproducer;
+  EVENT playlists and live seeking keep their n9.1 behaviour.
+
 - Reset finite concat input duration state on reopen and preserve buffered
   beginning packets when looping a freshly opened non-seekable input. Retain
   static duration/inpoint/outpoint behavior. Application bootstrap, required
