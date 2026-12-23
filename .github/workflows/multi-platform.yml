@@ -181,7 +181,8 @@ jobs:
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+          # The release runner has no jq; python3 reads the metadata JSON.
+          docker buildx imagetools create $(python3 -c 'import json,sys; print(" ".join("-t " + t for t in json.load(sys.stdin)["tags"]))' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf '${{ env.IMAGE_NAME }}@sha256:%s ' *)
 
       - name: Inspect image
