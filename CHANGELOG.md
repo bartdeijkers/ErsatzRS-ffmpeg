@@ -10,6 +10,12 @@ All notable changes are documented here using Keep a Changelog categories.
   pinned dependency/tool identities and relocated decoded-output gates. Builds
   are deferred until maintainer resume. Native ARM64 construction components
   pass; complete package/software acceptance and Intel execution are unverified.
+- Build the linux-arm64 and linux-arm (ARMv7) packages in the Release
+  workflow on the self-hosted Linux runner, following the pinned
+  ARM-PACKAGES.md recipes, and gate them under QEMU emulation with the same
+  version, graphics, SVG and HLS checks as linux-x64. A tagged release now
+  publishes all four Linux and Windows packages. Emulation proves software
+  execution only, not native ARM hardware.
 
 ### Fixed
 
