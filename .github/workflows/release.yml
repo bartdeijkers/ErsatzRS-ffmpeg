@@ -448,10 +448,11 @@ jobs:
           image_id="$(docker image inspect --format '{{.Id}}' "$rk_image")"
           printf '%s\n' "$ARM64_DEPENDENCY_IMAGE" > "$WORK/dependency-base-image.txt"
           printf '%s\n' "$image_id" > "$WORK/dependency-image-id.txt"
-          if docker run --rm --network none --entrypoint test "$image_id" -d /opt/ersatzrs-svg-sources; then
-            docker run --rm --network none --entrypoint tar "$image_id" \
-              -C /opt -cf - ersatzrs-svg-sources > "$WORK/svg-sources.tar"
-          fi
+          # Rockchip MPP/RGA licence and author notices are required in the package.
+          cid="$(docker create "$image_id" true)"
+          docker cp "$cid:/opt/ersatzrs-svg-sources" - > "$WORK/svg-sources.tar"
+          docker rm "$cid" >/dev/null
+          tar -tf "$WORK/svg-sources.tar" | grep -q '^ersatzrs-svg-sources/rkmpp-notices/'
           python3 "$GITHUB_WORKSPACE/images/ffmpeg-builds/prepare-arm-build.py" "$WORK" linuxarm64
           cd "$WORK"
           FFBUILD_IMAGE_OVERRIDE="$image_id" GIT_BRANCH_OVERRIDE="$FFTAG" ./build.sh linuxarm64 gpl 9.0
@@ -468,9 +469,7 @@ jobs:
           tar -C "$tmp" -xf "$src_archive"
           dest="ersatzrs-ffmpeg-${VERSION}-linux-arm64"
           rm -rf "${OUTDIR:?}/${dest:?}" && mkdir -p "$OUTDIR/$dest/build-info"
-          if [ -f "$WORK/svg-sources.tar" ]; then
-            tar -xf "$WORK/svg-sources.tar" -C "$OUTDIR/$dest/build-info"
-          fi
+          tar -xf "$WORK/svg-sources.tar" -C "$OUTDIR/$dest/build-info"
           cp "$WORK/dependency-base-image.txt" "$WORK/dependency-image-id.txt" "$OUTDIR/$dest/build-info/"
           ( cd "$WORK/ersatzrs-patches" && sha256sum *.patch ) \
             > "$OUTDIR/$dest/build-info/patches.sha256"
