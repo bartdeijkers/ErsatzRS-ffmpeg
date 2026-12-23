@@ -106,6 +106,10 @@ Bookworm. These ELF requirements do not imply native hardware acceptance.
 
 ## Package acceptance
 
+`.github/workflows/release.yml` automates these recipes in its `linux-arm64`
+and `linux-arm` jobs on the self-hosted Linux runner and gates each package
+with `scripts/verify-linux-package.sh` under QEMU emulation.
+
 Before publication, repackage the tools and license into the documented
 ErsatzRS archive layout and record source revisions, patch checksums, image
 identity and executable/archive SHA-256 checksums. Require clean Bookworm

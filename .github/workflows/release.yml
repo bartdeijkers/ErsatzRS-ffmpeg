@@ -5,10 +5,11 @@ name: Release
 # workflow produces the per-RID FFmpeg packages that ErsatzRS downloads at
 # startup (ADR-0008) and attaches them to the GitHub Release for the tag.
 #
-# This workflow builds linux-x64 and win-x64. ARM package construction uses
-# the pinned host-Docker recipes in images/ffmpeg-builds/ARM-PACKAGES.md;
-# attach their independently tested archives when publishing an ARM-capable
-# package release. macOS packages remain outside this workflow.
+# This workflow builds linux-x64, win-x64, linux-arm64 and linux-arm (ARMv7).
+# The ARM jobs automate the pinned host-Docker recipes in
+# images/ffmpeg-builds/ARM-PACKAGES.md and verify the packages under QEMU
+# emulation (scripts/verify-linux-package.sh). macOS packages remain outside
+# this workflow.
 # NOTE: the arm Docker images (images/linux/arm*) are fine — they
 # bundle only self-built codec libs (ldd | awk '/local/'), not glibc. But when
 # ARM RIDs are delivered as downloadable release *packages* their codec
@@ -50,6 +51,8 @@ on:
           - all
           - linux-x64
           - win-x64
+          - linux-arm64
+          - linux-arm
 
 env:
   # Upstream FFmpeg version these packages contain (independent of the repo
@@ -404,11 +407,213 @@ jobs:
           python scripts/verify-svg.py $ffmpeg.FullName
           if ($LASTEXITCODE -ne 0) { throw 'decoded SVG verification failed' }
 
+  linux-arm64:
+    name: Build linux-arm64 package
+    # Recipe: images/ffmpeg-builds/ARM-PACKAGES.md. Codecs are static, glibc is
+    # the host's (ELF baseline 2.28). The package gate runs under the runner's
+    # QEMU binfmt emulation: software execution only, no native hardware claim.
+    if: ${{ (github.event_name == 'workflow_dispatch' || (github.ref_name != 'v2.0.6' && github.ref_name != 'v2.0.7' && github.ref_name != 'v2.0.10')) && (github.event_name != 'workflow_dispatch' || github.event.inputs.target == 'all' || github.event.inputs.target == 'linux-arm64') }}
+    runs-on: [self-hosted, ersatzrs-linux-release]
+    env:
+      FFBUILDS_REF: d04d5526084bb699ca2b400c32bbab7eb3ebcb4e
+      # Reviewed BtbN dependency image (source revision e88e49f6), see ARM-PACKAGES.md.
+      ARM64_DEPENDENCY_IMAGE: ghcr.io/btbn/ffmpeg-builds/linuxarm64-gpl-9.0@sha256:baabcc5e87f0f1e5bc7ee8bdeb6e1548e46734810621603fc411fabc2f5a3975
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        env:
+          REF: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          echo "tag=${REF}" >> "$GITHUB_OUTPUT"
+          echo "version=${REF#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build linux-arm64 FFmpeg against the reviewed dependency image
+        env:
+          WORK: ${{ runner.temp }}/ffmpeg-builds-arm64
+          FFTAG: n${{ env.FFMPEG_VERSION }}
+        run: |
+          set -euo pipefail
+          rm -rf "${WORK:?}"
+          git clone https://github.com/BtbN/FFmpeg-Builds.git "$WORK"
+          git -C "$WORK" -c advice.detachedHead=false checkout "$FFBUILDS_REF"
+          # Extend the exact dependency image with the reviewed Rockchip MPP/RGA
+          # recipes. The image already carries static Cairo and librsvg.
+          rk_image="ersatzrs-ffmpeg-rk:linuxarm64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker build --build-arg BASE_IMAGE="$ARM64_DEPENDENCY_IMAGE" --build-arg FFBUILD_JOBS=4 \
+            -f "$GITHUB_WORKSPACE/images/ffmpeg-builds/rockchip/Dockerfile" \
+            -t "$rk_image" "$GITHUB_WORKSPACE/images/ffmpeg-builds"
+          image_id="$(docker image inspect --format '{{.Id}}' "$rk_image")"
+          printf '%s\n' "$ARM64_DEPENDENCY_IMAGE" > "$WORK/dependency-base-image.txt"
+          printf '%s\n' "$image_id" > "$WORK/dependency-image-id.txt"
+          if docker run --rm --network none --entrypoint test "$image_id" -d /opt/ersatzrs-svg-sources; then
+            docker run --rm --network none --entrypoint tar "$image_id" \
+              -C /opt -cf - ersatzrs-svg-sources > "$WORK/svg-sources.tar"
+          fi
+          python3 "$GITHUB_WORKSPACE/images/ffmpeg-builds/prepare-arm-build.py" "$WORK" linuxarm64
+          cd "$WORK"
+          FFBUILD_IMAGE_OVERRIDE="$image_id" GIT_BRANCH_OVERRIDE="$FFTAG" ./build.sh linuxarm64 gpl 9.0
+
+      - name: Repackage and verify linux-arm64
+        env:
+          WORK: ${{ runner.temp }}/ffmpeg-builds-arm64
+          OUTDIR: ${{ runner.temp }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          src_archive="$(ls "$WORK"/artifacts/*linuxarm64-gpl*.tar.xz | head -n1)"
+          tmp="$(mktemp -d)"
+          tar -C "$tmp" -xf "$src_archive"
+          dest="ersatzrs-ffmpeg-${VERSION}-linux-arm64"
+          rm -rf "${OUTDIR:?}/${dest:?}" && mkdir -p "$OUTDIR/$dest/build-info"
+          if [ -f "$WORK/svg-sources.tar" ]; then
+            tar -xf "$WORK/svg-sources.tar" -C "$OUTDIR/$dest/build-info"
+          fi
+          cp "$WORK/dependency-base-image.txt" "$WORK/dependency-image-id.txt" "$OUTDIR/$dest/build-info/"
+          ( cd "$WORK/ersatzrs-patches" && sha256sum *.patch ) \
+            > "$OUTDIR/$dest/build-info/patches.sha256"
+          find "$tmp" -type f -name ffmpeg  -exec cp {} "$OUTDIR/$dest/" \;
+          find "$tmp" -type f -name ffprobe -exec cp {} "$OUTDIR/$dest/" \;
+          find "$tmp" -iname 'LICENSE*'     -exec cp {} "$OUTDIR/$dest/" \;
+          chmod +x "$OUTDIR/$dest/ffmpeg" "$OUTDIR/$dest/ffprobe"
+          ( cd "$OUTDIR/$dest" && sha256sum ffmpeg ffprobe ) > "$OUTDIR/$dest/build-info/binaries.sha256"
+          bash "$GITHUB_WORKSPACE/scripts/verify-linux-package.sh" "$OUTDIR/$dest" linux/arm64 "$FFMPEG_VERSION"
+          pkg="${dest}.tar.gz"
+          tar -C "$OUTDIR" -czf "$OUTDIR/$pkg" "$dest"
+          ( cd "$OUTDIR" && sha256sum "$pkg" > "$pkg.sha256" )
+          rm -rf "${tmp:?}" "${OUTDIR:?}/${dest:?}"
+
+      - name: Upload linux-arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64
+          path: ${{ runner.temp }}/ersatzrs-ffmpeg-*-linux-arm64.tar.gz*
+          if-no-files-found: error
+
+  linux-arm:
+    name: Build linux-arm package
+    # ARMv7 hard-float. BtbN has no ARMv7 target, so this follows the
+    # ARM-PACKAGES.md recipe: pinned BtbN base image -> Debian Bookworm cross
+    # toolchain -> static dependency image -> SVG extension -> FFmpeg. Runtime
+    # baseline glibc 2.36 (Bookworm). The gate runs under QEMU emulation.
+    if: ${{ (github.event_name == 'workflow_dispatch' || (github.ref_name != 'v2.0.6' && github.ref_name != 'v2.0.7' && github.ref_name != 'v2.0.10')) && (github.event_name != 'workflow_dispatch' || github.event.inputs.target == 'all' || github.event.inputs.target == 'linux-arm') }}
+    runs-on: [self-hosted, ersatzrs-linux-release]
+    env:
+      FFBUILDS_REF: d04d5526084bb699ca2b400c32bbab7eb3ebcb4e
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        env:
+          REF: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          echo "tag=${REF}" >> "$GITHUB_OUTPUT"
+          echo "version=${REF#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build ARMv7 toolchain and dependency images
+        env:
+          WORK: ${{ runner.temp }}/ffmpeg-builds-armv7
+        run: |
+          set -euo pipefail
+          rm -rf "${WORK:?}"
+          git clone https://github.com/BtbN/FFmpeg-Builds.git "$WORK"
+          git -C "$WORK" -c advice.detachedHead=false checkout "$FFBUILDS_REF"
+          suffix="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # 1. Base image from the pinned BtbN images/base recipe, by exact ID.
+          docker build -t "ersatzrs-ffmpeg-armv7-base:${suffix}" "$WORK/images/base"
+          base_id="$(docker image inspect --format '{{.Id}}' "ersatzrs-ffmpeg-armv7-base:${suffix}")"
+          # BuildKit resolves FROM as an image name, not a bare local image ID.
+          base_ref="ersatzrs-ffmpeg-build-base:${base_id#sha256:}"
+          docker tag "$base_id" "$base_ref"
+          # 2. Add the ARMv7 recipes and generate the dependency Dockerfile.
+          python3 "$GITHUB_WORKSPACE/images/ffmpeg-builds/prepare-armv7-dependencies.py" "$WORK" "$base_id"
+          # 3. Cross toolchain on top of the exact base image.
+          docker build --build-arg BASE_IMAGE="$base_ref" \
+            -t "ersatzrs-ffmpeg-armv7-toolchain:${suffix}" "$WORK/images/base-linuxarmv7"
+          toolchain_id="$(docker image inspect --format '{{.Id}}' "ersatzrs-ffmpeg-armv7-toolchain:${suffix}")"
+          # The generated Dockerfile starts FROM this name; point it at the
+          # completed toolchain image instead of a registry image.
+          cd "$WORK"
+          toolchain_ref="$(awk '$1 == "FROM" && $3 == "AS" && $4 == "base-layer" { print $2; exit }' Dockerfile)"
+          test -n "$toolchain_ref"
+          docker tag "$toolchain_id" "$toolchain_ref"
+          # 4. Sources, then the static codec image (recipes already cap jobs at four).
+          ./download.sh
+          docker build -t "ersatzrs-ffmpeg-armv7-deps:${suffix}" .
+          deps_id="$(docker image inspect --format '{{.Id}}' "ersatzrs-ffmpeg-armv7-deps:${suffix}")"
+          deps_ref="ersatzrs-ffmpeg-build-base:${deps_id#sha256:}"
+          docker tag "$deps_id" "$deps_ref"
+          # 5. SVG extension (librsvg, pango, rav1e) on the exact codec image.
+          docker build --build-arg BASE_IMAGE="$deps_ref" --build-arg FFBUILD_JOBS=4 \
+            -t "ersatzrs-ffmpeg-armv7-svg:${suffix}" "$GITHUB_WORKSPACE/images/ffmpeg-builds/svg"
+          image_id="$(docker image inspect --format '{{.Id}}' "ersatzrs-ffmpeg-armv7-svg:${suffix}")"
+          {
+            echo "base_image_id=${base_id}"
+            echo "toolchain_image_id=${toolchain_id}"
+            echo "dependency_image_id=${deps_id}"
+            echo "svg_image_id=${image_id}"
+          } > "$WORK/dependency-image-ids.txt"
+          printf '%s\n' "$image_id" > "$WORK/svg-image-id.txt"
+          docker run --rm --network none --entrypoint cat "$toolchain_id" \
+            /opt/ersatzrs-armv7-toolchain-packages.txt > "$WORK/toolchain-packages.txt"
+          docker run --rm --network none --entrypoint tar "$image_id" \
+            -C /opt -cf - ersatzrs-svg-sources > "$WORK/svg-sources.tar"
+
+      - name: Build linux-arm FFmpeg
+        env:
+          WORK: ${{ runner.temp }}/ffmpeg-builds-armv7
+          FFTAG: n${{ env.FFMPEG_VERSION }}
+        run: |
+          set -euo pipefail
+          image_id="$(cat "$WORK/svg-image-id.txt")"
+          python3 "$GITHUB_WORKSPACE/images/ffmpeg-builds/prepare-arm-build.py" "$WORK" linuxarmv7
+          cd "$WORK"
+          FFBUILD_IMAGE_OVERRIDE="$image_id" GIT_BRANCH_OVERRIDE="$FFTAG" ./build.sh linuxarmv7 gpl 9.0
+
+      - name: Repackage and verify linux-arm
+        env:
+          WORK: ${{ runner.temp }}/ffmpeg-builds-armv7
+          OUTDIR: ${{ runner.temp }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          src_archive="$(ls "$WORK"/artifacts/*linuxarmv7-gpl*.tar.xz | head -n1)"
+          tmp="$(mktemp -d)"
+          tar -C "$tmp" -xf "$src_archive"
+          dest="ersatzrs-ffmpeg-${VERSION}-linux-arm"
+          rm -rf "${OUTDIR:?}/${dest:?}" && mkdir -p "$OUTDIR/$dest/build-info"
+          tar -xf "$WORK/svg-sources.tar" -C "$OUTDIR/$dest/build-info"
+          cp "$WORK/svg-image-id.txt" "$WORK/dependency-image-ids.txt" "$WORK/toolchain-packages.txt" \
+            "$OUTDIR/$dest/build-info/"
+          ( cd "$WORK/ersatzrs-patches" && sha256sum *.patch ) \
+            > "$OUTDIR/$dest/build-info/patches.sha256"
+          find "$tmp" -type f -name ffmpeg  -exec cp {} "$OUTDIR/$dest/" \;
+          find "$tmp" -type f -name ffprobe -exec cp {} "$OUTDIR/$dest/" \;
+          find "$tmp" -iname 'LICENSE*'     -exec cp {} "$OUTDIR/$dest/" \;
+          chmod +x "$OUTDIR/$dest/ffmpeg" "$OUTDIR/$dest/ffprobe"
+          ( cd "$OUTDIR/$dest" && sha256sum ffmpeg ffprobe ) > "$OUTDIR/$dest/build-info/binaries.sha256"
+          bash "$GITHUB_WORKSPACE/scripts/verify-linux-package.sh" "$OUTDIR/$dest" linux/arm/v7 "$FFMPEG_VERSION"
+          pkg="${dest}.tar.gz"
+          tar -C "$OUTDIR" -czf "$OUTDIR/$pkg" "$dest"
+          ( cd "$OUTDIR" && sha256sum "$pkg" > "$pkg.sha256" )
+          rm -rf "${tmp:?}" "${OUTDIR:?}/${dest:?}"
+
+      - name: Upload linux-arm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm
+          path: ${{ runner.temp }}/ersatzrs-ffmpeg-*-linux-arm.tar.gz*
+          if-no-files-found: error
+
   release:
     name: Publish release
     # Only publish for an actual tag push; workflow_dispatch is build-only.
     if: ${{ github.event_name == 'push' && (github.ref_name != 'v2.0.6' && github.ref_name != 'v2.0.7' && github.ref_name != 'v2.0.10') }}
-    needs: [linux-x64, win-x64, win-x64-verify]
+    needs: [linux-x64, win-x64, win-x64-verify, linux-arm64, linux-arm]
     runs-on: [self-hosted, ersatzrs-linux-release]
     permissions:
       contents: write
@@ -450,5 +655,5 @@ jobs:
             gh release create "$TAG" "${files[@]}" \
               --repo "$GITHUB_REPOSITORY" \
               --title "$TAG" \
-              --notes "FFmpeg ${FFMPEG_VERSION} for ErsatzRS (drawvg/cairo, drawtext with shaping, libsvtav1, libjxl, zimg). RIDs: linux-x64, win-x64."
+              --notes "FFmpeg ${FFMPEG_VERSION} for ErsatzRS (drawvg/cairo, drawtext with shaping, libsvtav1, libjxl, zimg). RIDs: linux-x64, linux-arm64, linux-arm, win-x64."
           fi
